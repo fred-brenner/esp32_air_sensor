@@ -3,6 +3,8 @@
 #include "SparkFunCCS811.h"
 #include <Wire.h>
 #include <Bonezegei_DHT11.h>
+#include <WiFi.h>
+#include <fauxmoESP.h>
 
 #define CCS811_ADDR 0x5A
 
@@ -11,7 +13,27 @@ CCS811 mySensor(CCS811_ADDR);
 
 #define DARKER_GREY 0x18E3
 
-uint8_t uiBrightness = 64;
+const uint8_t DISPLAY_BRIGHTNESS = 64;
+uint8_t uiBrightness = DISPLAY_BRIGHTNESS;
+
+const char *WIFI_SSID = "YOUR_WIFI_SSID";
+const char *WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
+const char *ALEXA_DEVICE_NAME = "Air Sensor Display";
+
+fauxmoESP fauxmo;
+
+bool displayEnabled = true;
+int currentVOC = 0;
+int currentCO2 = 0;
+float currentTempDeg = 0.0f;
+int currentHumidity = 0;
+unsigned long lastWiFiAttempt = 0;
+unsigned char alexaDeviceId = 0;
+bool alexaDeviceRegistered = false;
+
+void connectToWiFi();
+void setupAlexa();
+void setDisplayEnabled(bool enabled);
 
 static inline uint16_t scale565(uint16_t c, uint8_t factor) {
   uint8_t r = (c >> 11) & 0x1F;
@@ -66,12 +88,84 @@ void drawRing(int x, int y, int r, int val, int maxVal, const char *label, uint1
   tft.drawCentreString(label, x, y - r - 10, 2);
 }
 
+void setDisplayEnabled(bool enabled) {
+  if (displayEnabled == enabled) {
+    return;
+  }
+
+  displayEnabled = enabled;
+  if (displayEnabled) {
+    uiBrightness = DISPLAY_BRIGHTNESS;
+    initMeter = true;
+    tft.fillScreen(TFT_BLACK);
+    Serial.println("Display enabled");
+  } else {
+    uiBrightness = 0;
+    tft.fillScreen(TFT_BLACK);
+    Serial.println("Display disabled");
+  }
+
+  if (alexaDeviceRegistered && WiFi.status() == WL_CONNECTED) {
+    fauxmo.setState(alexaDeviceId, displayEnabled, displayEnabled ? 255 : 0);
+  }
+}
+
+void connectToWiFi() {
+  static bool warned = false;
+  if (WIFI_SSID == nullptr || *WIFI_SSID == '\0') {
+    if (!warned) {
+      Serial.println("WiFi SSID is not set. Update WIFI_SSID and WIFI_PASSWORD to enable network features.");
+      warned = true;
+    }
+    return;
+  }
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  Serial.printf("Connecting to %s", WIFI_SSID);
+
+  unsigned long startAttempt = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < 30000UL) {
+    delay(500);
+    Serial.print('.');
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf("\nWiFi connected. IP address: %s\n", WiFi.localIP().toString().c_str());
+  } else {
+    Serial.println("\nWiFi connection timed out. Will retry in the background.");
+  }
+
+  lastWiFiAttempt = millis();
+}
+
+void setupAlexa() {
+  fauxmo.createServer(true);
+  fauxmo.setPort(80);
+  fauxmo.enable(true);
+
+  alexaDeviceId = fauxmo.addDevice(ALEXA_DEVICE_NAME);
+  alexaDeviceRegistered = true;
+  fauxmo.onSetState([](unsigned char device_id, const char *device_name, bool state, unsigned char value) {
+    Serial.printf("Alexa requested %s to turn %s\n", device_name, state ? "ON" : "OFF");
+    setDisplayEnabled(state);
+  });
+
+  if (WiFi.status() == WL_CONNECTED) {
+    fauxmo.setState(alexaDeviceId, displayEnabled, displayEnabled ? 255 : 0);
+  }
+}
+
 void setup(void) {
   Serial.begin(115200);
+  connectToWiFi();
+
   SPI.begin(TFT_SCLK, -1, TFT_MOSI, TFT_CS);
   tft.begin();
   tft.setRotation(0);
   tft.fillScreen(TFT_BLACK);
+
+  setupAlexa();
 
   Wire.begin(SDA, SCL, 100000);
   dht.begin();
@@ -86,23 +180,38 @@ void setup(void) {
 }
 
 void loop() {
-  int voc = 0;
-  int co2 = 0;
+  if (WiFi.status() == WL_CONNECTED) {
+    fauxmo.handle();
+  } else {
+    unsigned long now = millis();
+    if (now - lastWiFiAttempt > 10000UL) {
+      lastWiFiAttempt = now;
+      connectToWiFi();
+    }
+  }
 
   if (mySensor.dataAvailable()) {
     mySensor.readAlgorithmResults();
-    voc = mySensor.getTVOC();
-    co2 = mySensor.getCO2();
-    Serial.printf("CO2: %d ppm, VOC: %d ppb\n", co2, voc);
+    currentVOC = mySensor.getTVOC();
+    currentCO2 = mySensor.getCO2();
+    Serial.printf("CO2: %d ppm, VOC: %d ppb\n", currentCO2, currentVOC);
   }
 
-  float tempDeg = 0;
-  int hum = 0;
   if (dht.getData()) {
-    tempDeg = dht.getTemperature();
-    hum     = dht.getHumidity();
-    Serial.printf("Temperature: %.1f°C  Humidity: %d%%\n", tempDeg, hum);
+    currentTempDeg = dht.getTemperature();
+    currentHumidity = dht.getHumidity();
+    Serial.printf("Temperature: %.1f°C  Humidity: %d%%\n", currentTempDeg, currentHumidity);
   }
+
+  if (!displayEnabled) {
+    delay(500);
+    return;
+  }
+
+  int voc = currentVOC;
+  int co2 = currentCO2;
+  float tempDeg = currentTempDeg;
+  int hum = currentHumidity;
 
   // clear center area
   tft.fillCircle(120, 120, 85, C(DARKER_GREY));
